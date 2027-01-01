@@ -8,7 +8,7 @@ App de dados simple para Android.
 
 ## Descargar
 
-Descarga `Dados.apk` desde la sección [Releases](../../releases) e instálalo en tu teléfono
+Descarga [`Dados.apk`](https://github.com/pedro2213195743-del/dados-apk/raw/main/Dados.apk) e instálalo en tu teléfono
 (permite "instalar apps de orígenes desconocidos"). Requiere Android 5.0+.
 
 ## Compilar
