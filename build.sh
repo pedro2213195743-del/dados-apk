@@ -10,7 +10,7 @@ JAR=$SDK/platforms/android-34/android.jar
 rm -rf build && mkdir -p build/res build/classes build/dex
 
 "$BT/aapt2" compile --dir res -o build/res/res.zip
-"$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml \
+"$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -0 wav \
   -o build/unsigned.apk --java build/gen build/res/res.zip
 
 javac -source 8 -target 8 -Xlint:-options -classpath "$JAR" -d build/classes \

@@ -1,10 +1,21 @@
 # 🎲 Dados
 
-App de dados simple para Android.
+App de dados premium para Android, con mesa de casino y física real.
 
-- Elige de 1 a 3 dados con **−** / **+**
-- Toca los dados o el botón **TIRAR**
-- Muestra el resultado (o la suma)
+## Cómo lanzar
+
+- **Agita el teléfono**: los dados se revuelven dentro de la mesa mientras agitas y caen al parar
+- **Desliza** el dedo sobre la mesa para lanzarlos en esa dirección
+- **Toca** la mesa o el botón **LANZAR**
+
+## Efectos
+
+- Física: rebotes contra el borde de madera, choques entre dados, saltos y volteretas
+- Sombras dinámicas según la altura de cada dado
+- Sonidos sintetizados: golpes en madera, choques entre dados, caída en el tapete, whoosh y campanita de resultado (con paneo estéreo)
+- Vibración háptica en cada golpe
+- Resultado animado con total; **¡DOBLES!**, **¡TRIPLES!** o **¡JACKPOT!** con confeti y brillo dorado
+- De 1 a 6 dados, botón de silencio, ajustes guardados
 
 ## Descargar
 
@@ -16,5 +27,6 @@ Descarga [`Dados.apk`](https://github.com/pedro2213195743-del/dados-apk/raw/main
 Sin Gradle, solo con el Android SDK (build-tools 34 y platform android-34):
 
 ```bash
+python3 tools/gen_sounds.py   # (opcional) regenera los sonidos en res/raw/
 ./build.sh
 ```
