@@ -1,6 +1,6 @@
 # 🎲 Dados
 
-App de dados premium para Android, con mesa de casino y física real.
+App de dados premium para Android: dados en 3D real sobre una mesa de casino, con física.
 
 ## Cómo lanzar
 
@@ -10,7 +10,8 @@ App de dados premium para Android, con mesa de casino y física real.
 
 ## Efectos
 
-- Física: rebotes contra el borde de madera, choques entre dados, saltos y volteretas
+- Dados cúbicos en 3D con perspectiva e iluminación: giran en el aire, ruedan arista sobre arista y caen sobre una cara (el resultado es la cara de arriba)
+- Física: rebotes contra el borde de madera, choques entre dados y saltos
 - Sombras dinámicas según la altura de cada dado
 - Sonidos sintetizados: golpes en madera, choques entre dados, caída en el tapete, whoosh y campanita de resultado (con paneo estéreo)
 - Vibración háptica en cada golpe

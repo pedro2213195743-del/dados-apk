@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.LightingColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
@@ -26,17 +27,20 @@ import java.util.Comparator;
 import java.util.Random;
 
 /**
- * Mesa de casino con física de dados: rebotes, choques, saltos, volteretas,
- * sombras, partículas y resultado animado.
+ * Mesa de casino con dados en 3D real: cubos con orientación 3D que giran,
+ * ruedan arista sobre arista y caen sobre una cara. El resultado es la cara
+ * que queda hacia arriba. Incluye sombras, partículas y resultado animado.
  */
 public class TableView extends View {
 
     static final class Die {
-        float x, y, vx, vy, z, vz, angle, omega, phase;
-        int value = 1, flip;
+        float x, y, vx, vy, z, vz;      // posición en la mesa (z = altura de la base)
+        final float[] R = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // orientación (cuerpo → mundo)
+        float wx, wy, wz;               // velocidad angular (rad/s)
         boolean resting = true;
         long lastSound;
         float popT = 1f;
+        float sx, sy;                   // centro proyectado en pantalla
     }
 
     static final class Particle {
@@ -44,9 +48,25 @@ public class TableView extends View {
         int color, type; // 0 polvo, 1 confeti, 2 destello
     }
 
+    // Caras del cubo: índices de esquinas (bit0 = +x, bit1 = +y, bit2 = +z), en sentido antihorario visto desde fuera.
+    private static final int[][] FACE_CORNERS = {
+            {4, 5, 7, 6},  // +Z
+            {0, 2, 3, 1},  // -Z
+            {1, 3, 7, 5},  // +X
+            {0, 4, 6, 2},  // -X
+            {2, 6, 7, 3},  // +Y
+            {0, 1, 5, 4},  // -Y
+    };
+    // Caras opuestas suman 7, como en un dado real.
+    private static final int[] FACE_VALUE = {1, 6, 3, 4, 2, 5};
+    private static final int[] FACE_AXIS = {2, 2, 0, 0, 1, 1};
+    private static final float[] FACE_SIGN = {1, -1, 1, -1, 1, -1};
+
     private static final int[] CONFETTI = {0xFFFFD54F, 0xFFFFF8E1, 0xFFE53935, 0xFF66BB6A, 0xFF42A5F5, 0xFFFFB300};
     private static final float POP = 0.35f;
-    private static final Comparator<Die> BY_Z = (a, b) -> Float.compare(a.z, b.z);
+    private static final float TILT = 0.38f;   // inclinación de cámara: deja ver el costado de los dados
+    private static final float LX = -0.4f, LY = 0.2f, LZ = 0.89f;  // luz desde arriba, algo a la izquierda
+    private static final Comparator<Die> DEPTH = (a, b) -> Float.compare(a.y + a.z * 1.5f, b.y + b.z * 1.5f);
 
     private final float d;
     private final Random rnd = new Random();
@@ -58,10 +78,13 @@ public class TableView extends View {
 
     private final RectF outer = new RectF(), felt = new RectF(), dst = new RectF();
     private final Path feltPath = new Path();
-    private float S;
+    private float S, camZ, vpX, vpY;
     private final Bitmap[] faces = new Bitmap[7];
     private Bitmap shadowBmp, glowBmp;
     private final Bitmap noise;
+    private final float[] cornersX = new float[8], cornersY = new float[8];
+    private final float[] srcPts = new float[8], dstPts = new float[8];
+    private final Matrix faceMatrix = new Matrix();
 
     private final Paint bmp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint shadowPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -77,7 +100,7 @@ public class TableView extends View {
     private final Paint smallPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint partPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final ColorFilter[] shades = new ColorFilter[17];
+    private final ColorFilter[] shades = new ColorFilter[33];
 
     private boolean rolling;
     private long lastFrame;
@@ -92,8 +115,8 @@ public class TableView extends View {
     public TableView(Context c) {
         super(c);
         d = getResources().getDisplayMetrics().density;
-        for (int i = 0; i <= 16; i++) {
-            int v = (int) (255 * (0.45f + 0.55f * i / 16f));
+        for (int i = 0; i <= 32; i++) {
+            int v = Math.round(255 * i / 32f);
             shades[i] = new LightingColorFilter(Color.rgb(v, v, v), 0);
         }
         // textura de fieltro
@@ -160,7 +183,10 @@ public class TableView extends View {
         felt.set(outer.left + rail, outer.top + rail, outer.right - rail, outer.bottom - rail);
         feltPath.reset();
         feltPath.addRoundRect(felt, 18 * d, 18 * d, Path.Direction.CW);
-        S = Math.min(76 * d, felt.width() / 4.3f);
+        S = Math.min(66 * d, felt.width() / 4.8f);
+        camZ = h * 2.6f;
+        vpX = felt.centerX();
+        vpY = felt.bottom + felt.height() * 0.15f;
 
         woodPaint.setShader(new LinearGradient(0, outer.top, 0, outer.bottom,
                 new int[]{0xFF8D6E63, 0xFF5D4037, 0xFF4E342E, 0xFF3E2723}, null, Shader.TileMode.CLAMP));
@@ -179,47 +205,50 @@ public class TableView extends View {
     }
 
     private void buildBitmaps() {
-        int res = Math.max(16, Math.round(S * 1.5f));
+        int res = Math.max(16, Math.round(S * 1.6f));
         for (int v = 1; v <= 6; v++) faces[v] = renderFace(v, res);
+        srcPts[0] = 0;   srcPts[1] = 0;
+        srcPts[2] = res; srcPts[3] = 0;
+        srcPts[4] = res; srcPts[5] = res;
+        srcPts[6] = 0;   srcPts[7] = res;
 
-        int sres = Math.round(S * 1.5f);
+        int sres = Math.round(S * 1.6f);
         shadowBmp = Bitmap.createBitmap(sres, sres, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(shadowBmp);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        p.setColor(0xCC000000);
-        p.setMaskFilter(new BlurMaskFilter(S * 0.09f, BlurMaskFilter.Blur.NORMAL));
+        p.setColor(0xDD000000);
+        p.setMaskFilter(new BlurMaskFilter(S * 0.1f, BlurMaskFilter.Blur.NORMAL));
         float m = (sres - S) / 2f;
-        c.drawRoundRect(new RectF(m, m, m + S, m + S), S * 0.2f, S * 0.2f, p);
+        c.drawRoundRect(new RectF(m, m, m + S, m + S), S * 0.15f, S * 0.15f, p);
 
-        int gres = Math.round(S * 1.7f);
+        int gres = Math.round(S * 2f);
         glowBmp = Bitmap.createBitmap(gres, gres, Bitmap.Config.ARGB_8888);
         c = new Canvas(glowBmp);
         p.setColor(0xFFFFC107);
-        p.setMaskFilter(new BlurMaskFilter(S * 0.16f, BlurMaskFilter.Blur.NORMAL));
-        m = (gres - S * 1.05f) / 2f;
-        c.drawRoundRect(new RectF(m, m, gres - m, gres - m), S * 0.22f, S * 0.22f, p);
+        p.setMaskFilter(new BlurMaskFilter(S * 0.2f, BlurMaskFilter.Blur.NORMAL));
+        m = (gres - S * 1.15f) / 2f;
+        c.drawRoundRect(new RectF(m, m, gres - m, gres - m), S * 0.25f, S * 0.25f, p);
     }
 
+    /** Una cara del dado: cuadrada y opaca, con bisel en los bordes para simular aristas redondeadas. */
     private Bitmap renderFace(int v, int s) {
         Bitmap b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(b);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        float r = s * 0.2f;
-        // canto biselado
-        p.setShader(new LinearGradient(0, 0, s, s, 0xFFFFFFFF, 0xFFBDB4A3, Shader.TileMode.CLAMP));
-        c.drawRoundRect(new RectF(0, 0, s, s), r, r, p);
-        // cara superior
-        float in = s * 0.055f;
-        RectF top = new RectF(in, in, s - in, s - in);
-        p.setShader(new LinearGradient(0, 0, s, s, 0xFFFFFEFA, 0xFFEAE2D2, Shader.TileMode.CLAMP));
-        c.drawRoundRect(top, r * 0.8f, r * 0.8f, p);
-        // brillo especular
-        p.setShader(new RadialGradient(s * 0.28f, s * 0.22f, s * 0.62f, 0x90FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-        c.drawRoundRect(top, r * 0.8f, r * 0.8f, p);
+        // base (arista)
+        c.drawColor(0xFFC9BFAE);
+        // bisel: degradado de la arista hacia el centro
+        float in = s * 0.07f;
+        float r = s * 0.16f;
+        RectF face = new RectF(in, in, s - in, s - in);
+        p.setColor(0xFFDCD3C3);
+        c.drawRoundRect(new RectF(in * 0.45f, in * 0.45f, s - in * 0.45f, s - in * 0.45f), r * 1.2f, r * 1.2f, p);
+        p.setShader(new RadialGradient(s * 0.42f, s * 0.38f, s * 0.75f, 0xFFFFFDF6, 0xFFEDE5D6, Shader.TileMode.CLAMP));
+        c.drawRoundRect(face, r, r, p);
         p.setShader(null);
 
-        float a = s * 0.28f, mm = s * 0.5f, bb = s * 0.72f;
-        float pr = s * 0.085f;
+        float a = s * 0.27f, mm = s * 0.5f, bb = s * 0.73f;
+        float pr = s * 0.082f;
         float[] xy;
         switch (v) {
             case 1: xy = new float[]{mm, mm}; break;
@@ -229,17 +258,17 @@ public class TableView extends View {
             case 5: xy = new float[]{a, a, bb, a, mm, mm, a, bb, bb, bb}; break;
             default: xy = new float[]{a, a, bb, a, a, mm, bb, mm, a, bb, bb, bb}; break;
         }
+        boolean red = v == 1;
+        float rr = red ? pr * 1.7f : pr;
         for (int i = 0; i < xy.length; i += 2) {
-            boolean red = v == 1;
-            float rr = red ? pr * 1.55f : pr;
             float cx = xy[i], cy = xy[i + 1];
-            // reflejo inferior (hueco cóncavo)
+            // reflejo inferior del hueco (pip cóncavo)
             p.setShader(null);
-            p.setColor(0xAAFFFFFF);
-            c.drawCircle(cx + rr * 0.14f, cy + rr * 0.14f, rr, p);
-            int inC = red ? 0xFF6D0000 : 0xFF050505;
-            int outC = red ? 0xFFE53935 : 0xFF3C3C3C;
-            p.setShader(new RadialGradient(cx - rr * 0.25f, cy - rr * 0.25f, rr * 1.2f, inC, outC, Shader.TileMode.CLAMP));
+            p.setColor(0xCCFFFFFF);
+            c.drawCircle(cx + rr * 0.12f, cy + rr * 0.12f, rr * 1.04f, p);
+            int inC = red ? 0xFF5A0000 : 0xFF050505;
+            int outC = red ? 0xFFD32F2F : 0xFF3A3A3A;
+            p.setShader(new RadialGradient(cx - rr * 0.25f, cy - rr * 0.25f, rr * 1.25f, inC, outC, Shader.TileMode.CLAMP));
             c.drawCircle(cx, cy, rr, p);
         }
         return b;
@@ -249,21 +278,92 @@ public class TableView extends View {
         dice.clear();
         int cols = Math.min(count, 3);
         int rows = (count + cols - 1) / cols;
-        float gap = S * 1.35f;
+        float gap = S * 1.6f;
         for (int i = 0; i < count; i++) {
             Die die = new Die();
             int row = i / cols, col = i % cols;
             int inRow = Math.min(cols, count - row * cols);
             die.x = felt.centerX() + (col - (inRow - 1) / 2f) * gap;
-            die.y = felt.centerY() + S * 0.6f + (row - (rows - 1) / 2f) * gap;
-            die.angle = rnd.nextFloat() * 30 - 15;
-            die.value = 1 + rnd.nextInt(6);
+            die.y = felt.centerY() + S * 0.5f + (row - (rows - 1) / 2f) * gap;
+            randomRotation(die.R);
+            alignToFace(die.R, 1f);
             dice.add(die);
         }
         rolling = false;
         resultText = null;
         special = false;
         invalidate();
+    }
+
+    // ---------------------------------------------------------------- matemáticas 3D
+
+    /** Rotación aleatoria uniforme (cuaternión de Shoemake). */
+    private void randomRotation(float[] R) {
+        double u1 = rnd.nextDouble(), u2 = rnd.nextDouble() * Math.PI * 2, u3 = rnd.nextDouble() * Math.PI * 2;
+        double a = Math.sqrt(1 - u1), b = Math.sqrt(u1);
+        float qx = (float) (a * Math.sin(u2)), qy = (float) (a * Math.cos(u2));
+        float qz = (float) (b * Math.sin(u3)), qw = (float) (b * Math.cos(u3));
+        R[0] = 1 - 2 * (qy * qy + qz * qz); R[1] = 2 * (qx * qy - qz * qw);     R[2] = 2 * (qx * qz + qy * qw);
+        R[3] = 2 * (qx * qy + qz * qw);     R[4] = 1 - 2 * (qx * qx + qz * qz); R[5] = 2 * (qy * qz - qx * qw);
+        R[6] = 2 * (qx * qz - qy * qw);     R[7] = 2 * (qy * qz + qx * qw);     R[8] = 1 - 2 * (qx * qx + qy * qy);
+    }
+
+    /** R = Rot(eje, ángulo) · R (fórmula de Rodrigues). El eje debe ser unitario. */
+    private static void rotate(float[] R, float kx, float ky, float kz, float ang) {
+        float c = (float) Math.cos(ang), s = (float) Math.sin(ang), t = 1 - c;
+        float m0 = t * kx * kx + c,      m1 = t * kx * ky - s * kz, m2 = t * kx * kz + s * ky;
+        float m3 = t * kx * ky + s * kz, m4 = t * ky * ky + c,      m5 = t * ky * kz - s * kx;
+        float m6 = t * kx * kz - s * ky, m7 = t * ky * kz + s * kx, m8 = t * kz * kz + c;
+        for (int col = 0; col < 3; col++) {
+            float r0 = R[col], r1 = R[3 + col], r2 = R[6 + col];
+            R[col]     = m0 * r0 + m1 * r1 + m2 * r2;
+            R[3 + col] = m3 * r0 + m4 * r1 + m5 * r2;
+            R[6 + col] = m6 * r0 + m7 * r1 + m8 * r2;
+        }
+    }
+
+    /** Re-ortonormaliza R (Gram-Schmidt) para evitar deriva numérica. */
+    private static void orthonormalize(float[] R) {
+        float ax = R[0], ay = R[3], az = R[6];
+        float l = (float) Math.sqrt(ax * ax + ay * ay + az * az);
+        ax /= l; ay /= l; az /= l;
+        float bx = R[1], by = R[4], bz = R[7];
+        float dot = ax * bx + ay * by + az * bz;
+        bx -= dot * ax; by -= dot * ay; bz -= dot * az;
+        l = (float) Math.sqrt(bx * bx + by * by + bz * bz);
+        bx /= l; by /= l; bz /= l;
+        R[0] = ax; R[3] = ay; R[6] = az;
+        R[1] = bx; R[4] = by; R[7] = bz;
+        R[2] = ay * bz - az * by;
+        R[5] = az * bx - ax * bz;
+        R[8] = ax * by - ay * bx;
+    }
+
+    /** Índice (0..5) de la cara que mira hacia arriba. */
+    private static int upFace(float[] R) {
+        int best = 0;
+        float bestZ = -2f;
+        for (int f = 0; f < 6; f++) {
+            float z = R[6 + FACE_AXIS[f]] * FACE_SIGN[f];
+            if (z > bestZ) { bestZ = z; best = f; }
+        }
+        return best;
+    }
+
+    private static int value(Die die) { return FACE_VALUE[upFace(die.R)]; }
+
+    /** Gira el dado una fracción del camino para que la cara más alta quede plana. Devuelve el ángulo restante. */
+    private static float alignToFace(float[] R, float frac) {
+        int f = upFace(R);
+        int ax = FACE_AXIS[f];
+        float sg = FACE_SIGN[f];
+        float nx = R[ax] * sg, ny = R[3 + ax] * sg, nz = R[6 + ax] * sg;
+        // eje = n × Z
+        float kx = ny, ky = -nx;
+        float sn = (float) Math.sqrt(kx * kx + ky * ky);
+        float ang = (float) Math.atan2(sn, nz);
+        if (sn > 1e-6f) rotate(R, kx / sn, ky / sn, 0f, ang * frac);
+        return ang * (1f - frac);
     }
 
     // ---------------------------------------------------------------- lanzamientos
@@ -277,6 +377,13 @@ public class TableView extends View {
         invalidate();
     }
 
+    private void randomSpin(Die die, float min, float max) {
+        float x = rnd.nextFloat() - 0.5f, y = rnd.nextFloat() - 0.5f, z = (rnd.nextFloat() - 0.5f) * 0.6f;
+        float l = (float) Math.sqrt(x * x + y * y + z * z) + 1e-4f;
+        float m = min + rnd.nextFloat() * (max - min);
+        die.wx = x / l * m; die.wy = y / l * m; die.wz = z / l * m;
+    }
+
     /** Lanzamiento desde abajo, como desde la mano. */
     void throwDice() {
         if (dice.isEmpty()) return;
@@ -284,13 +391,14 @@ public class TableView extends View {
         int n = dice.size();
         for (int i = 0; i < n; i++) {
             Die die = dice.get(i);
-            die.x = clampX(felt.centerX() + (i - (n - 1) / 2f) * S * 0.9f + (rnd.nextFloat() - 0.5f) * S * 0.4f);
-            die.y = felt.bottom - S * 0.7f - rnd.nextFloat() * S * 0.3f;
+            die.x = clampX(felt.centerX() + (i - (n - 1) / 2f) * S * 1.1f + (rnd.nextFloat() - 0.5f) * S * 0.4f);
+            die.y = felt.bottom - S * 0.8f - rnd.nextFloat() * S * 0.3f;
             die.vx = (rnd.nextFloat() - 0.5f) * 1100 * d;
             die.vy = -(1500 + rnd.nextFloat() * 900) * d;
             die.z = 20 * d;
             die.vz = (900 + rnd.nextFloat() * 500) * d;
-            die.omega = (rnd.nextFloat() - 0.5f) * 1500;
+            randomRotation(die.R);
+            randomSpin(die, 12f, 24f);
         }
         if (sfx != null) { sfx.whoosh(); sfx.haptic(20, 90); }
     }
@@ -306,7 +414,7 @@ public class TableView extends View {
             die.vy = fvy * (0.75f + rnd.nextFloat() * 0.5f) + (rnd.nextFloat() - 0.5f) * 400 * d;
             die.z = Math.max(die.z, 10 * d);
             die.vz = 600 * d + sp * 0.25f * (0.7f + rnd.nextFloat() * 0.6f);
-            die.omega = (rnd.nextFloat() - 0.5f) * 1500;
+            randomSpin(die, 10f, 22f);
         }
         if (sfx != null) { sfx.whoosh(); sfx.haptic(20, 90); }
     }
@@ -331,14 +439,16 @@ public class TableView extends View {
             if (mag > 6f && die.z <= 0f) {
                 die.vz = Math.max(die.vz, (250 + mag * 28) * d * (0.6f + rnd.nextFloat() * 0.6f));
             }
-            die.omega += (rnd.nextFloat() - 0.5f) * mag * 40;
+            die.wx += (rnd.nextFloat() - 0.5f) * mag * 0.9f;
+            die.wy += (rnd.nextFloat() - 0.5f) * mag * 0.9f;
+            die.wz += (rnd.nextFloat() - 0.5f) * mag * 0.4f;
             die.resting = false;
         }
         invalidate();
     }
 
     private float clampX(float x) {
-        return Math.max(felt.left + S * 0.6f, Math.min(felt.right - S * 0.6f, x));
+        return Math.max(felt.left + S * 0.7f, Math.min(felt.right - S * 0.7f, x));
     }
 
     @Override
@@ -386,9 +496,15 @@ public class TableView extends View {
         return (x - felt.centerX()) / (felt.width() / 2f);
     }
 
+    private void kick(Die die, float amount) {
+        die.wx += (rnd.nextFloat() - 0.5f) * amount;
+        die.wy += (rnd.nextFloat() - 0.5f) * amount;
+        die.wz += (rnd.nextFloat() - 0.5f) * amount * 0.5f;
+    }
+
     private void step(float h) {
         float g = 3200 * d;
-        float half = S * 0.55f;
+        float half = S * 0.62f;
         long now = SystemClock.uptimeMillis();
         for (Die die : dice) {
             if (die.resting) continue;
@@ -400,7 +516,7 @@ public class TableView extends View {
                     die.z = 0f;
                     float imp = -die.vz;
                     if (imp > 160 * d) {
-                        die.vz = imp * 0.38f;
+                        die.vz = imp * 0.36f;
                         die.z = 0.01f;
                         if (now - die.lastSound > 35) {
                             die.lastSound = now;
@@ -410,7 +526,7 @@ public class TableView extends View {
                             }
                         }
                         if (imp > 420 * d) dust(die.x, die.y);
-                        die.omega += (rnd.nextFloat() - 0.5f) * imp / d * 0.4f;
+                        kick(die, imp / d * 0.012f);
                     } else {
                         die.vz = 0f;
                     }
@@ -420,27 +536,24 @@ public class TableView extends View {
             float sp = (float) Math.hypot(die.vx, die.vy);
             // fricción
             if (!air && sp > 0f) {
-                float ns = Math.max(0f, sp - 700 * d * h) * (1f - 1.2f * h);
+                float ns = Math.max(0f, sp - 750 * d * h) * (1f - 1.3f * h);
                 die.vx *= ns / sp;
                 die.vy *= ns / sp;
-                die.omega *= (1f - 4f * h);
             } else if (air) {
                 die.vx *= (1f - 0.15f * h);
                 die.vy *= (1f - 0.15f * h);
             }
-            die.omega = Math.max(-1100f, Math.min(1100f, die.omega));
             die.x += die.vx * h;
             die.y += die.vy * h;
-            die.angle += die.omega * h;
 
             // bordes de madera
             float imp = 0f;
-            if (die.x - half < felt.left)   { die.x = felt.left + half;   if (die.vx < 0) { imp = -die.vx; die.vx = -die.vx * 0.6f; } }
-            if (die.x + half > felt.right)  { die.x = felt.right - half;  if (die.vx > 0) { imp = die.vx;  die.vx = -die.vx * 0.6f; } }
-            if (die.y - half < felt.top)    { die.y = felt.top + half;    if (die.vy < 0) { imp = Math.max(imp, -die.vy); die.vy = -die.vy * 0.6f; } }
-            if (die.y + half > felt.bottom) { die.y = felt.bottom - half; if (die.vy > 0) { imp = Math.max(imp, die.vy);  die.vy = -die.vy * 0.6f; } }
+            if (die.x - half < felt.left)   { die.x = felt.left + half;   if (die.vx < 0) { imp = -die.vx; die.vx = -die.vx * 0.55f; } }
+            if (die.x + half > felt.right)  { die.x = felt.right - half;  if (die.vx > 0) { imp = die.vx;  die.vx = -die.vx * 0.55f; } }
+            if (die.y - half < felt.top)    { die.y = felt.top + half;    if (die.vy < 0) { imp = Math.max(imp, -die.vy); die.vy = -die.vy * 0.55f; } }
+            if (die.y + half > felt.bottom) { die.y = felt.bottom - half; if (die.vy > 0) { imp = Math.max(imp, die.vy);  die.vy = -die.vy * 0.55f; } }
             if (imp > 90 * d) {
-                die.omega += (rnd.nextFloat() - 0.5f) * imp / d * 0.5f;
+                kick(die, imp / d * 0.015f);
                 if (now - die.lastSound > 35 && sfx != null) {
                     die.lastSound = now;
                     sfx.wood(imp / (1800 * d), pan(die.x));
@@ -448,33 +561,46 @@ public class TableView extends View {
                 }
             }
 
-            // voltereta (pseudo 3D)
+            // rotación 3D
             sp = (float) Math.hypot(die.vx, die.vy);
-            if (air || sp > 250 * d) {
-                die.phase += (sp / (S * 2.2f) + (air ? 4f : 0f)) * h;
+            float tilt = 0f;
+            if (!air) {
+                if (sp > 170 * d) {
+                    // rueda arista sobre arista en la dirección del movimiento
+                    float r = S * 0.62f;
+                    float tx = -die.vy / r, ty = die.vx / r;
+                    float bl = Math.min(1f, 9f * h);
+                    die.wx += (tx - die.wx) * bl;
+                    die.wy += (ty - die.wy) * bl;
+                    die.wz *= (1f - 2.5f * h);
+                } else {
+                    // pierde impulso y cae sobre la cara más cercana
+                    die.wx *= Math.max(0f, 1f - 12f * h);
+                    die.wy *= Math.max(0f, 1f - 12f * h);
+                    die.wz *= Math.max(0f, 1f - 5f * h);
+                    tilt = alignToFace(die.R, Math.min(1f, 10f * h));
+                }
             } else {
-                float target = (float) (Math.round(die.phase / Math.PI) * Math.PI);
-                die.phase += (target - die.phase) * Math.min(1f, h * 12f);
+                die.wx *= (1f - 0.1f * h);
+                die.wy *= (1f - 0.1f * h);
+                die.wz *= (1f - 0.1f * h);
             }
-            int k = (int) Math.floor((die.phase + Math.PI / 2) / Math.PI);
-            if (k != die.flip) {
-                die.flip = k;
-                int nv = 1 + rnd.nextInt(5);
-                die.value = nv >= die.value ? nv + 1 : nv;
-            }
+            float wl = (float) Math.sqrt(die.wx * die.wx + die.wy * die.wy + die.wz * die.wz);
+            if (wl > 35f) { die.wx *= 35f / wl; die.wy *= 35f / wl; die.wz *= 35f / wl; wl = 35f; }
+            if (wl > 1e-4f) rotate(die.R, die.wx / wl, die.wy / wl, die.wz / wl, wl * h);
+            orthonormalize(die.R);
 
             // reposo
-            float target = (float) (Math.round(die.phase / Math.PI) * Math.PI);
-            if (!air && die.vz == 0f && sp < 8 * d && Math.abs(die.phase - target) < 0.02f && Math.abs(die.omega) < 8f) {
+            if (!air && die.vz == 0f && sp < 8 * d && wl < 0.3f && (tilt < 0.004f || Math.abs(alignToFace(die.R, 0f)) < 0.004f)) {
+                alignToFace(die.R, 1f);
                 die.vx = die.vy = 0f;
-                die.omega = 0f;
-                die.phase = target;
+                die.wx = die.wy = die.wz = 0f;
                 die.resting = true;
             }
         }
 
         // choques entre dados
-        float min = S * 1.02f;
+        float min = S * 1.15f;
         for (int i = 0; i < dice.size(); i++) {
             Die a = dice.get(i);
             for (int j = i + 1; j < dice.size(); j++) {
@@ -493,8 +619,8 @@ public class TableView extends View {
                     a.vx -= jImp * nx; a.vy -= jImp * ny;
                     b.vx += jImp * nx; b.vy += jImp * ny;
                     a.resting = b.resting = false;
-                    a.omega += (rnd.nextFloat() - 0.5f) * rel / d * 0.6f;
-                    b.omega += (rnd.nextFloat() - 0.5f) * rel / d * 0.6f;
+                    kick(a, rel / d * 0.015f);
+                    kick(b, rel / d * 0.015f);
                     if (rel > 80 * d && now - a.lastSound > 35 && sfx != null) {
                         a.lastSound = b.lastSound = now;
                         sfx.clack(rel / (1500 * d), pan((a.x + b.x) / 2f));
@@ -515,15 +641,17 @@ public class TableView extends View {
         int n = dice.size();
         int total = 0;
         boolean same = n >= 2;
+        int first = value(dice.get(0));
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < n; i++) {
             Die die = dice.get(i);
-            total += die.value;
-            if (die.value != dice.get(0).value) same = false;
+            int v = value(die);
+            total += v;
+            if (v != first) same = false;
             if (i > 0) sb.append("  +  ");
-            sb.append(die.value);
+            sb.append(v);
             die.popT = -i * 0.07f;
-            sparks(die.x, die.y);
+            sparks(die.x, die.y - S * TILT);
         }
         resultTotal = total;
         resultText = String.valueOf(total);
@@ -564,8 +692,8 @@ public class TableView extends View {
             Particle p = new Particle();
             double a = rnd.nextFloat() * Math.PI * 2;
             float v = (120 + rnd.nextFloat() * 220) * d;
-            p.x = x + (float) Math.cos(a) * S * 0.45f;
-            p.y = y + (float) Math.sin(a) * S * 0.45f;
+            p.x = x + (float) Math.cos(a) * S * 0.5f;
+            p.y = y + (float) Math.sin(a) * S * 0.5f;
             p.vx = (float) Math.cos(a) * v;
             p.vy = (float) Math.sin(a) * v;
             p.size = (1.5f + rnd.nextFloat() * 2f) * d;
@@ -654,56 +782,100 @@ public class TableView extends View {
         c.drawRect(felt.left, felt.top, felt.left + sh, felt.bottom, inner[2]);
         c.drawRect(felt.right - sh, felt.top, felt.right, felt.bottom, inner[3]);
         // logo impreso en el tapete
-        c.drawText("DADOS", felt.centerX(), felt.centerY() + S * 0.6f + 16 * d, logoPaint);
+        c.drawText("DADOS", felt.centerX(), felt.centerY() + S * 0.5f + 16 * d, logoPaint);
         c.restore();
         float ins = 3 * d;
         c.drawRoundRect(felt.left - ins, felt.top - ins, felt.right + ins, felt.bottom + ins, 20 * d, 20 * d, inlayPaint);
     }
 
+    /** Proyección con perspectiva y cámara inclinada (se ve la cara de arriba y un costado). */
+    private void project(float X, float Y, float Z, float[] ox, float[] oy, int i) {
+        float s = camZ / (camZ - Z);
+        ox[i] = vpX + (X - vpX) * s;
+        oy[i] = vpY + (Y - Z * TILT - vpY) * s;
+    }
+
     private void drawDice(Canvas c) {
         order.clear();
         order.addAll(dice);
-        Collections.sort(order, BY_Z);
-        for (Die die : order) {
-            float sx = Math.max(0.12f, Math.abs((float) Math.cos(die.phase)));
-            float lift = die.z;
-            float sc = 1f + lift / (S * 3f);
-            if (die.popT >= 0f && die.popT < POP) sc *= 1f + 0.16f * (float) Math.sin(Math.PI * die.popT / POP);
-            float so = 3 * d + lift * 0.5f;
+        Collections.sort(order, DEPTH);
+        float hs = S / 2f;
 
-            // sombra
+        // sombras primero (están sobre el tapete, debajo de todos los dados)
+        for (Die die : order) {
+            float lift = die.z;
+            float so = 4 * d + lift * 0.55f;
+            float yaw = (float) Math.toDegrees(Math.atan2(die.R[3], die.R[0]));
             c.save();
-            c.translate(die.x + so * 0.6f, die.y + so);
-            c.rotate(die.angle);
-            float ss = 1f + lift / (S * 5f);
-            c.scale(ss * Math.max(0.5f, sx), ss);
-            shadowPaint.setAlpha((int) (210 / (1f + lift / (S * 0.9f))));
-            float hs = S * 0.75f;
-            dst.set(-hs, -hs, hs, hs);
+            c.translate(die.x + so * 0.55f, die.y + so * 0.8f);
+            c.rotate(yaw);
+            float ss = 1.05f + lift / (S * 4f);
+            c.scale(ss, ss);
+            shadowPaint.setAlpha((int) (200 / (1f + lift / (S * 0.9f))));
+            float sh = S * 0.8f;
+            dst.set(-sh, -sh, sh, sh);
             c.drawBitmap(shadowBmp, null, dst, shadowPaint);
             c.restore();
+        }
+
+        for (Die die : order) {
+            float[] R = die.R;
+            // altura del centro: la esquina más baja toca el tapete (al rodar sobre una arista se eleva)
+            float cz = die.z + hs * (Math.abs(R[6]) + Math.abs(R[7]) + Math.abs(R[8]));
+            // 8 esquinas del cubo en el mundo → pantalla
+            for (int k = 0; k < 8; k++) {
+                float bx = (k & 1) != 0 ? hs : -hs;
+                float by = (k & 2) != 0 ? hs : -hs;
+                float bz = (k & 4) != 0 ? hs : -hs;
+                float wx = die.x + R[0] * bx + R[1] * by + R[2] * bz;
+                float wy = die.y + R[3] * bx + R[4] * by + R[5] * bz;
+                float wz = cz + R[6] * bx + R[7] * by + R[8] * bz;
+                project(wx, wy, wz, cornersX, cornersY, k);
+            }
+            // centro proyectado (para efectos)
+            float s = camZ / (camZ - cz);
+            die.sx = vpX + (die.x - vpX) * s;
+            die.sy = vpY + (die.y - cz * TILT - vpY) * s;
+
+            float sc = 1f;
+            if (die.popT >= 0f && die.popT < POP) sc = 1f + 0.14f * (float) Math.sin(Math.PI * die.popT / POP);
 
             // brillo dorado en dobles/triples
             if (special && resultText != null) {
                 float pulse = resultT < 2f ? 0.6f + 0.4f * (float) Math.abs(Math.sin(resultT * 5f)) : 0.75f;
                 glowPaint.setAlpha((int) (255 * pulse));
+                float yaw = (float) Math.toDegrees(Math.atan2(R[3], R[0]));
                 c.save();
-                c.translate(die.x, die.y);
-                c.rotate(die.angle);
-                float gh = S * 0.85f;
+                c.translate(die.x, die.y - S * TILT * 0.5f);
+                c.rotate(yaw);
+                float gh = S;
                 dst.set(-gh, -gh, gh, gh);
                 c.drawBitmap(glowBmp, null, dst, glowPaint);
                 c.restore();
             }
 
-            // dado
             c.save();
-            c.translate(die.x, die.y - lift * 0.15f);
-            c.rotate(die.angle);
-            c.scale(sc * sx, sc);
-            bmp.setColorFilter(shades[Math.round(sx * 16)]);
-            dst.set(-S / 2f, -S / 2f, S / 2f, S / 2f);
-            c.drawBitmap(faces[die.value], null, dst, bmp);
+            if (sc != 1f) c.scale(sc, sc, die.sx, die.sy);
+            for (int f = 0; f < 6; f++) {
+                int[] q = FACE_CORNERS[f];
+                float area = 0f;
+                for (int k = 0; k < 4; k++) {
+                    int a = q[k], b = q[(k + 1) & 3];
+                    area += cornersX[a] * cornersY[b] - cornersX[b] * cornersY[a];
+                }
+                if (area <= 2f) continue;  // cara de espaldas a la cámara
+                int ax = FACE_AXIS[f];
+                float sg = FACE_SIGN[f];
+                float light = (R[ax] * LX + R[3 + ax] * LY + R[6 + ax] * LZ) * sg;
+                float bright = 0.6f + 0.4f * Math.max(0f, light);
+                for (int k = 0; k < 4; k++) {
+                    dstPts[k * 2] = cornersX[q[k]];
+                    dstPts[k * 2 + 1] = cornersY[q[k]];
+                }
+                if (!faceMatrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) continue;
+                bmp.setColorFilter(shades[Math.round(Math.min(1f, bright) * 32)]);
+                c.drawBitmap(faces[FACE_VALUE[f]], faceMatrix, bmp);
+            }
             c.restore();
         }
     }
